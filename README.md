@@ -12,16 +12,21 @@
 
 ## After each raid
 
-1. Out of combat, click **RAID → Export raid**. Wait for the interface to reload. Log out to finish writing the files.
-2. Go to **[Upload a raid](https://savagesraids.com/?view=upload)**. Select the combat log and the raid scans below from `_forever_`.
-3. Enter the upload password from your raid lead, review the selected raid and publish it. Published reports are public.
+1. Wait for loot awards, click **RAID → Export raid** out of combat, let the interface reload, then log out.
+2. Open [Upload a raid](https://savagesraids.com/?view=upload) in desktop Chrome or Edge. First time, check **Remember folder on this device** if desired and choose `World of Warcraft/_forever_`. Next time, click **Make latest raid ZIP**.
+3. Check Team 2, the raid date and bosses. Enter the Team 2 password and click **Publish raid**.
 
-| File | Where to find it |
-| --- | --- |
-| Combat log for that raid | `Logs/WoWCombatLog*.txt` |
-| Raid scans | `WTF/Account/<your account>/SavedVariables/SavagesRaidAuditor.lua` |
+WoW saves the files. The site creates a ZIP locally and previews it automatically. Download the ZIP only if you want a copy. The reviewed report becomes public. Raw game files and your password stay out of the ZIP.
 
-One combat log is enough if it covers every fight. If the raid spans multiple logs, select all of them together (up to 12). Include the **WTF** file for gear and readiness. Skip the `.bak` copy and the add-on source files. Keep your account folder and upload password private.
+### If the folder shortcut is unavailable
+
+Choose **Choose individual files instead**. Pick the raid’s `Logs/WoWCombatLog*.txt` file and `WTF/Account/<your account>/SavedVariables/SavagesRaidAuditor.lua`. If logging restarted, pick all logs from that raid together. Keep your account folder private. Skip the `.bak` copy.
+
+## Boss loot
+
+In Barrow Deeps and Hyjal, open the boss corpse if you can. The add-on records items WoW reports for the encounter or identifies on that boss. If nobody running the recorder sees an item, it can be missing from the report. The player who picked it up may be the master looter.
+
+For award names, run the recorder on the master looter’s client or a client receiving Gargul awards. Keep the interface loaded through distribution. Only one clearly matched item and raider can receive an award label. Auctionator prices are optional per-item snapshots. Bind-on-pickup gear has no auction estimate.
 
 ## What’s included
 

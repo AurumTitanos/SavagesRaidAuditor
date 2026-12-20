@@ -679,6 +679,280 @@ local function beginClock(age)
     updateClock(t)
 end
 
+-- Boss loot is observation-only. Keep source GUIDs, raw links and Gargul
+-- transaction keys in memory. Only confirmed kill rows go into SavedVariables.
+local loot={}
+do
+    local active,recent,listening,pendingItems=nil,{},{},{}
+    local function number(v,min,max)
+        v=safe(v)
+        if type(v)=="number" and v>=min and v<=max and v==math.floor(v) then return v end
+    end
+    local function stringValue(v)
+        v=safe(v)
+        if type(v)=="string" and v~="" and #v<=256 then return v end
+    end
+    local function zone()
+        if not A.context() then return end
+        local z=call(GetRealZoneText) or call(GetInstanceInfo)
+        if type(z)~="string" then return end
+        z=z:lower():gsub("^the ","")
+        if z:match("^barrows? deeps?$") then return "barrow" end
+        z=z:gsub("^battle for ",""):gsub("^battle of ",""):gsub("^mount ","")
+        if z=="hyjal" or z=="hyjal summit" then return "hyjal" end
+    end
+    local function roster(e,value)
+        local v=stringValue(value)
+        if not v then return end
+        -- The Forever client uses both first-surname and first surname.
+        -- Match the whole character and allow only a recognized realm suffix.
+        local realm=call(GetNormalizedRealmName)
+        local function key(s) return s:lower():gsub("[- ]+"," ") end
+        local name=key(v)
+        if realm and realm~="" then
+            local suffix=" "..key(realm)
+            if name:sub(-#suffix)==suffix then name=name:sub(1,-#suffix-1) end
+        end
+        local found
+        for _,p in pairs(e.players or {}) do
+            if p.name and key(p.name)==name then
+                if found or p.name=="Unknown" then return end
+                found=p.name
+            end
+        end
+        return found
+    end
+    local function details(o)
+        local r=o.row
+        local ref=o.link or ("item:"..r.itemID)
+        local get=(C_Item and C_Item.GetItemInfo) or GetItemInfo
+        if not get then return end
+        local ok,name,_,quality,level,_,_,_,_,_,icon,_,_,_,bind=pcall(get,ref)
+        if not ok or not stringValue(name) then return end
+        r.name=stringValue(name)
+        r.quality=number(quality,0,8)
+        r.level=number(level,1,10000)
+        r.icon=number(icon,1,2147483647) or number(call(C_Item and C_Item.GetItemIconByID,r.itemID),1,2147483647)
+        r.bindType=number(bind,0,10)
+        local stats=call((C_Item and C_Item.GetItemStats) or GetItemStats,ref)
+        if type(stats)=="table" then
+            local n=0
+            for k,v in pairs(stats) do
+                if n>=32 then break end
+                if stringValue(k) and #k<=64 and (k:match("^ITEM_MOD_[A-Z0-9_]+$") or k:match("^RESISTANCE[0-6]_NAME$"))
+                   and number(v,-1000000,1000000) then
+                    r.stats=r.stats or {}
+                    r.stats[k]=v
+                    n=n+1
+                end
+            end
+        end
+        o.loaded=true
+        -- Auctionator's price is a per-item snapshot in copper. Scans may
+        -- have no recorded age. Never substitute vendor or disenchant value.
+        local api=Auctionator and Auctionator.API and Auctionator.API.v1
+        if r.bindType==1 or not api or now()-r.at>30 then return end
+        local price=number(call(api.GetAuctionPriceByItemID,addon,r.itemID),1,1000000000000)
+        if price then
+            r.priceCopper=price
+            r.priceAt=math.floor(now())
+            r.priceAgeDays=number(call(api.GetAuctionAgeByItemID,addon,r.itemID),0,21)
+        end
+    end
+    local function capture(s,id,qty,link,kind,who)
+        if not number(id,1,100000000) or not number(qty,1,10000) then return end
+        link=stringValue(link)
+        if link and tonumber(link:match("item:(%d+)"))~=id then return end
+        local o=s.items[id]
+        if not o then
+            if #s.rows>=64 then return end
+            local r={itemID=id,at=math.floor(now()),source=kind,quantity=qty}
+            local title=link and link:match("|h%[([^%[%]|]+)%]|h")
+            if title and #title<=96 then r.name=title end
+            o={row=r,link=link,receipts=0,visible=0}
+            s.items[id]=o
+            s.rows[#s.rows+1]=r
+            if s.pull.kill then s.pull.loot=s.rows end
+        end
+        local r=o.row
+        if kind=="boss" then
+            -- LOOT_READY, LOOT_OPENED and reopening a corpse may show
+            -- the same slots. Use the largest simultaneous stack total.
+            o.visible=math.max(o.visible,qty)
+        else
+            local receiver=roster(s.pull,who)
+            local t=GetTime()
+            if o.last and t-o.last<.2 and receiver==o.lastName and qty==o.lastQty then return end
+            if o.receipts>0 and r.looter~=receiver then o.mixed=true end
+            o.last,o.lastName,o.lastQty=t,receiver,qty
+            o.receipts=math.min(10000,o.receipts+qty)
+            r.source="encounter"
+            if not o.mixed then r.looter=receiver else r.looter=nil end
+        end
+        r.quantity=math.max(o.receipts,o.visible)
+        if r.quantity~=1 then r.winner,r.awardSource=nil,nil end
+        if not o.loaded then
+            pcall(details,o)
+            if not o.loaded then pendingItems[id]=true end
+        end
+    end
+    function loot.identify()
+        if not active then return end
+        local function unit(u)
+            local id=stringValue(call(UnitGUID,u))
+            if not id or not id:match("^Creature%-") and not id:match("^Vehicle%-") then return end
+            local name,last=call(UnitName,u)
+            if name==active.pull.boss or name and last and name.." "..last==active.pull.boss then
+                active.bosses[id]=true
+            end
+        end
+        for i=1,5 do unit("boss"..i) end
+        unit("target")
+    end
+    local function scopes(includeActive,fn)
+        if not active and not recent[1] then return end
+        local z=zone()
+        if not z then return end
+        if includeActive and active and active.zone==z then fn(active) end
+        for _,s in ipairs(recent) do
+            local age=now()-s.pull.ended
+            if s.zone==z and age>=0 and age<=600 then fn(s) end
+        end
+    end
+    local function inspectSlots()
+        local keyed={}
+        scopes(true,function(s)
+            for guid in pairs(s.bosses) do keyed[guid]=s end
+        end)
+        if not next(keyed) or not GetLootSourceInfo then return end
+        local count=number(call(GetNumLootItems),1,128)
+        if not count then return end
+        local totals={}
+        for slot=1,count do
+            local link=stringValue(call(GetLootSlotLink,slot))
+            local id=link and tonumber(link:match("item:(%d+)"))
+            if id then
+                local parts={pcall(GetLootSourceInfo,slot)}
+                if parts[1] then
+                    for i=2,#parts,2 do
+                        local guid=stringValue(parts[i])
+                        local amount=number(parts[i+1],1,10000)
+                        if guid and not amount and #parts==2 then
+                            local _,_,q=call(GetLootSlotInfo,slot)
+                            amount=number(q,1,10000)
+                        end
+                        local s=keyed[guid]
+                        if s and amount then
+                            local rows=totals[s] or {}
+                            totals[s]=rows
+                            local value=rows[id] or {qty=0,link=link}
+                            value.qty=value.qty+amount
+                            rows[id]=value
+                        end
+                    end
+                end
+            end
+        end
+        for s,rows in pairs(totals) do
+            for id,v in pairs(rows) do capture(s,id,v.qty,v.link,"boss") end
+        end
+    end
+    local function award(ev,entry)
+        if type(entry)~="table" or not recent[1] then return end
+        local key=stringValue(entry.checksum)
+        if not key then return end
+        local z=zone()
+        if not z then return end
+        local id=number(entry.itemID,1,100000000)
+        local stamp=number(entry.timestamp,1,4102444800)
+        local match,owner,ambiguous
+        for _,s in ipairs(recent) do
+            if s.zone==z then
+                for item,o in pairs(s.items) do
+                    if o.award==key then
+                        if ev=="GL.ITEM_UNAWARDED" then
+                            o.award,o.row.winner,o.row.awardSource=nil,nil,nil
+                            return
+                        elseif item~=id then return end
+                    end
+                    if item==id and stamp and stamp>=s.pull.ended-3 and stamp<=now()+5 and stamp-s.pull.ended<=7200 then
+                        if match then ambiguous=true end
+                        match,owner=o,s.pull
+                    end
+                end
+            end
+        end
+        if ev=="GL.ITEM_UNAWARDED" or not match or ambiguous or match.row.quantity~=1 or entry.isBonusLoot then return end
+        if match.award and match.award~=key then
+            match.conflict=true
+            match.row.winner,match.row.awardSource=nil,nil
+        end
+        if match.conflict then return end
+        local winner=roster(owner,entry.awardedTo)
+        if winner or match.award==key then
+            match.award,match.row.winner,match.row.awardSource=key,winner,winner and "gargul" or nil
+        end
+    end
+    local function register()
+        -- Gargul Classes/AwardedLoot.lua emits the same event locally and
+        -- after processing a remote award. Never inspect or store chat.
+        local events=Gargul and Gargul.Events
+        if not events or type(events.register)~="function" then return end
+        for _,event in ipairs({"GL.ITEM_AWARDED","GL.ITEM_AWARD_EDITED","GL.ITEM_UNAWARDED"}) do
+            if not listening[event] then
+                local ok,result=pcall(events.register,events,addon.."."..event,event,function(ev,entry)
+                    pcall(award,ev,entry)
+                end)
+                listening[event]=ok and result~=false
+            end
+        end
+    end
+    function loot.reset() active,recent,pendingItems=nil,{},{} end
+    function loot.begin(e)
+        active=nil
+        local z=zone()
+        if not z or e.dungeon or not number(e.id,1,1000000) then return end
+        active={pull=e,zone=z,items={},rows={},bosses={}}
+        loot.identify()
+        register()
+    end
+    function loot.finish(e)
+        local s=active
+        active=nil
+        if s and s.pull==e and e.kill and not e.incomplete then
+            recent[#recent+1]=s
+            if #recent>32 then table.remove(recent,1) end
+            if #s.rows>0 then e.loot=s.rows end
+        end
+    end
+    function loot.observe(ev,...)
+        if not active and not recent[1] then return end
+        if ev=="ENCOUNTER_LOOT_RECEIVED" then
+            local eid,id,link,qty,who=...
+            eid=safe(eid)
+            local match,conflict
+            scopes(true,function(s)
+                if s.pull.id==eid then
+                    if match then conflict=true end
+                    match=s
+                end
+            end)
+            if match and not conflict then capture(match,id,qty,link,"encounter",who) end
+        elseif ev=="LOOT_READY" or ev=="LOOT_OPENED" then
+            inspectSlots()
+        elseif ev=="GET_ITEM_INFO_RECEIVED" then
+            local id,ok=...
+            id=safe(id)
+            if not id or not pendingItems[id] or not safe(ok) then return end
+            pendingItems[id]=nil
+            scopes(true,function(s)
+                local o=s.items[id]
+                if o and not o.loaded and now()-o.row.at<=30 then pcall(details,o) end
+            end)
+        end
+    end
+end
+
 local function finish(id,result,interrupted)
     local d=A.db
     local e=d.active
@@ -689,6 +963,7 @@ local function finish(id,result,interrupted)
     e.duration=math.max(0,e.ended-e.at)
     if interrupted then e.incomplete=true
     elseif result~=nil then e.kill=result==1 or result==true end
+    pcall(loot.finish,e)
     meter.queue(e)
     local list=e.dungeon and d.dungeonPulls or d.pulls
     list[#list+1]=e
@@ -762,6 +1037,7 @@ local function start(id,boss,difficulty,size)
     d.active={at=now(),serverOffsetMinutes=d.serverOffsetMinutes,boss=boss or "Unknown encounter",id=id,difficulty=difficulty,
         size=size,players=snapshot(),zone=call(GetRealZoneText),logging=isLogging(),advanced=isAdvanced(),
         dungeon=dungeon or nil}
+    pcall(loot.begin,d.active)
     meter.anchor(d.active)
     if dungeon then
         d.active.sessionId=dungeonMarker("pull",d.active.boss,id,d.active.players,true)
@@ -837,6 +1113,7 @@ local function event(_,ev,...)
     if not A.db then return end
     if ev=="DAMAGE_METER_RESET" then meter.reset() A.changed=true return end
     if ev=="PLAYER_ENTERING_WORLD" then
+        if not A.context() then loot.reset() end
         syncClock()
         meter.idle()
         reconcile()
@@ -855,7 +1132,7 @@ local function event(_,ev,...)
             if not valid or age<0 or age>86400 or (active.zone and zone and zone~=active.zone)
                 or inProgress==false or (not inProgress and not A.combat()) then
                 finish(nil,nil,true)
-            elseif not active.dungeon and not clockStart then beginClock(age) end
+            elseif not active.dungeon and not clockStart then beginClock(age) pcall(loot.begin,active) end
         end
         schedule(true)
     elseif ev=="PLAYER_LOGOUT" then
@@ -877,6 +1154,10 @@ local function event(_,ev,...)
                 if guid and A.units[guid] then dirty[guid]=true end
             end
         end
+    elseif ev=="INSTANCE_ENCOUNTER_ENGAGE_UNIT" or ev=="PLAYER_TARGET_CHANGED" then
+        if A.db.active then pcall(loot.identify) end
+    elseif ev=="LOOT_READY" or ev=="LOOT_OPENED" or ev=="ENCOUNTER_LOOT_RECEIVED" or ev=="GET_ITEM_INFO_RECEIVED" then
+        pcall(loot.observe,ev,...)
     elseif ev=="ENCOUNTER_START" then
         local id,name,difficulty,size=...
         start(safe(id),safe(name),safe(difficulty),safe(size))
@@ -910,6 +1191,7 @@ local function event(_,ev,...)
         buffDue=0
         schedule(false)
     elseif ev=="ZONE_CHANGED_NEW_AREA" then
+        if not A.context() then loot.reset() end
         if A.db.active and not A.db.active.dungeon and not A.context() then finish(nil,nil,true) end
         reconcile()
         schedule(true)
@@ -973,6 +1255,7 @@ end
 local f=CreateFrame("Frame")
 for _,name in ipairs({"PLAYER_LOGIN","PLAYER_ENTERING_WORLD","PLAYER_LOGOUT","GROUP_ROSTER_UPDATE",
     "INSPECT_READY","READY_CHECK","PLAYER_REGEN_DISABLED","PLAYER_REGEN_ENABLED",
+    "LOOT_READY","LOOT_OPENED","ENCOUNTER_LOOT_RECEIVED","GET_ITEM_INFO_RECEIVED","INSTANCE_ENCOUNTER_ENGAGE_UNIT","PLAYER_TARGET_CHANGED",
     "ENCOUNTER_START","ENCOUNTER_END","BOSS_KILL","UNIT_DIED","PLAYER_EQUIPMENT_CHANGED","PLAYER_TALENT_UPDATE",
     "PLAYER_GUILD_UPDATE","ZONE_CHANGED_NEW_AREA","UNIT_CONNECTION","UNIT_AURA","DAMAGE_METER_RESET"}) do
     pcall(f.RegisterEvent,f,name)
