@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: SAVAGES Raid Auditor
+## Notes: Automatic raid logging, boss timer, gear and readiness checks. Click RAID to export.
+## Version: 1.4.0
+## SavedVariables: SavagesRaidDB
+
+Glass.lua
+Inspector.lua
+Raid.lua
+Panel.lua
