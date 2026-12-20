@@ -2,6 +2,8 @@
 
 **[Download the add-on ZIP](https://github.com/AurumTitanos/SavagesRaidAuditor/releases/latest/download/SavagesRaidAuditor.zip)**
 
+[VirusTotal report for v1.5.0](https://www.virustotal.com/gui/file/f58ff0a901caf490533af478447ee77213dd79f518ea9e6f564a488ae3445949) · **0 of 63** security vendors flagged this ZIP.
+
 ## Install once
 
 1. Close WoW and unzip the download.
